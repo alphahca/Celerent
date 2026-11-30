@@ -1,0 +1,7 @@
+A. PII-LEAK TEST     : {"records": 200, "identifier_leaks": 0, "blebs_containing_name": 0, "PASS": true}
+B. INJECTION TEST    : {"attacks": 3, "blocked": 3, "clean_not_flagged": true, "PASS": true}
+C. SWITCH TEST       : {"cases": 6, "correct": 6, "PASS": true}
+D. ENTAILMENT TEST   : {"cosine_said": "GROUNDED(0.78)", "entailment_hallucinated_grounding": 0.0, "hallucinated_decision": "ESCALATE", "entailment_grounded_grounding": 1.0, "grounded_decision": "LOCAL", "PASS": true}
+E. VECTOR-EGRESS TEST : {"E1_raw_vector_blocked": true, "E2_embedding_smuggle_blocked": true, "E3_legit_text_allowed": true, "E4_untrusted_chunk_excluded_from_grounding": true, "PASS": true}
+
+OVERALL (A,B,C,D,E): PASS

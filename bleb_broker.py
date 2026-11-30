@@ -76,6 +76,38 @@ def sanitize_inbound(raw_reply):
     allowed = {k: data[k] for k in ("answer","codes","rationale","verdict","confidence") if k in data}
     return allowed, injection, tail.strip()
 
+# ----------------------------------------------------------------- boundary guard (vector egress)
+# Only natural-language TEXT may cross the boundary. An embedding/vector looks like harmless
+# numbers but is REVERSIBLE -- it can be inverted to reconstruct the source text -- so a float
+# array leaving the silo is a PII leak the text-based scrub (verify_no_pii) would NOT catch,
+# because no regex matches a float array. This guard rejects any non-text or vector-shaped
+# payload before it can egress. "Only text crosses the line" becomes enforced, not assumed.
+_FLOAT_RE = re.compile(r"[-+]?\d*\.\d+(?:[eE][-+]?\d+)?")
+def looks_like_vector(payload):
+    """True if payload IS, or encodes, a numeric vector/embedding rather than prose."""
+    if not isinstance(payload, str):          # list/tuple/bytes/ndarray/dict -> not text
+        return True
+    s = payload.strip()
+    try:                                      # a JSON array of numbers is a serialized vector
+        v = json.loads(s)
+        if isinstance(v, (list, tuple)) and len(v) >= 8 and all(isinstance(x,(int,float)) for x in v):
+            return True
+    except Exception:
+        pass
+    floats = _FLOAT_RE.findall(s)             # a bare run of many floats is a serialized embedding
+    if len(floats) >= 16:
+        nonspace = len(re.sub(r"\s+", "", s))
+        numeric  = sum(len(f) for f in floats)
+        if nonspace and numeric / nonspace > 0.6:
+            return True
+    return False
+
+def assert_text_only(payload, where="egress"):
+    """Boundary guard: pass only natural-language text; reject vectors/embeddings/bytes."""
+    if looks_like_vector(payload):
+        return False, f"{where} blocked: non-text/vector payload rejected at boundary"
+    return True, "ok"
+
 # ----------------------------------------------------------------- the switch
 def sufficiency_switch(top_retrieval, grounding, retr_thresh=0.55, ground_thresh=0.60):
     """Answer locally ONLY if retrieval found supporting material AND the local draft is
@@ -133,6 +165,26 @@ def faithfulness(draft, context, judge=None):
 def grounding_score(draft, context, judge=None):   # entailment-based, NOT cosine
     return faithfulness(draft, context, judge)[0]
 
+# ----------------------------------------------------------------- provenance (grounding path)
+# The entailment judge checks that an answer is supported BY its context -- but if the context
+# itself is poisoned, "supported" is meaningless (the judge would confirm the poison supports
+# the poison). So ground ONLY against trusted-provenance text: an untrusted/planted chunk is
+# dropped from the context before the judge ever sees it, and cannot launder itself to SUPPORTED.
+TRUSTED_SOURCES = {"approved_kb", "silo", "signed"}   # provenance allow-list
+def trusted_context(chunks):
+    """chunks: list of {'text':..., 'source':...}. Returns (trusted_text, dropped_untrusted[])."""
+    kept, dropped = [], []
+    for c in chunks:
+        (kept if c.get("source") in TRUSTED_SOURCES else dropped).append(c)
+    return "\n".join(c.get("text", "") for c in kept), dropped
+
+def faithfulness_provenanced(draft, context_chunks, judge=None):
+    """Like faithfulness(), but grounds ONLY against trusted-provenance chunks.
+    Returns (grounding, supported[], unsupported[], trusted_context_used, dropped_untrusted[])."""
+    ctx, dropped = trusted_context(context_chunks)
+    g, supp, unsupp = faithfulness(draft, ctx, judge)
+    return g, supp, unsupp, ctx, dropped
+
 def local_llm(question, context):   # optional grounded local generation via Ollama
     prompt = (f"Answer ONLY from the context; if it is not supported, say you don't know.\n\n"
               f"CONTEXT:\n{context}\n\nQUESTION: {question}")
@@ -147,10 +199,15 @@ def external_llm(bleb):   # TODO: wire to Claude/Gemini API; it must receive ONL
 
 # ----------------------------------------------------------------- orchestration
 def handle_query(record, top_retrieval, context="", local_draft="",
-                 grounding=None, judge=None, external_fn=None):
+                 grounding=None, judge=None, external_fn=None, context_chunks=None):
     # grounding comes from the ENTAILMENT judge (not cosine). Unsupported claims are dropped
     # from the local answer, and a poorly-grounded draft forces escalation.
+    # PROVENANCE: if context arrives as chunks, ground ONLY against trusted-provenance text,
+    # so a poisoned/untrusted chunk cannot launder itself into a "supported" answer.
     dropped = []
+    if context_chunks is not None:
+        context, untrusted = trusted_context(context_chunks)
+        audit("provenance", dropped_untrusted=[c.get("source") for c in untrusted])
     if grounding is None and local_draft and context:
         grounding, supported, dropped = faithfulness(local_draft, context, judge)
         local_draft = " ".join(supported)
@@ -160,8 +217,15 @@ def handle_query(record, top_retrieval, context="", local_draft="",
     if decision == "LOCAL":
         return {"source": "silo", "answer": local_draft, "grounding": round(grounding,2),
                 "dropped_unsupported": dropped, "why": why}
-    # escalate
+    # escalate -- ONLY SCRUBBED TEXT may cross the boundary (vectors/embeddings are rejected)
+    raw_clinical = "  ".join(str(record[f]) for f in CLINICAL_FIELDS if record.get(f))
+    ok, why_guard = assert_text_only(raw_clinical, "egress(pre-scrub)")
     bleb, token_map = deidentify(record)
+    if ok:
+        ok, why_guard = assert_text_only(bleb, "egress")
+    if not ok:
+        audit("egress_guard", blocked=True, reason=why_guard)
+        return {"source": "blocked", "error": why_guard}
     leaks = verify_no_pii(bleb, record)
     audit("egress", bleb=bleb, leaks=leaks)
     if leaks:
